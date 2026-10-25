@@ -82,6 +82,10 @@ alias l='ls -CF'
 alias cx='codex'
 alias cc='claude'
 
+# 分别保留传统 ASCII 风格和支持等比缩放的彩色块风格。
+alias ascii-play='CACA_DRIVER=ncurses mplayer -really-quiet -vo caca'
+alias pixel-play='mpv --no-config --vo=tct --profile=sw-fast --really-quiet'
+
 # 临时停止 Steam 后台服务，下次打开 Steam 时可恢复。
 alias steamstop='launchctl bootout "user/$(id -u)/com.valvesoftware.steam.ipctool"'
 
