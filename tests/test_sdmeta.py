@@ -63,6 +63,51 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("日出", result.stdout)
 
+    def test_qwen_edit_reads_both_output_ports(self):
+        graph = {
+            "3": {"class_type": "KSampler", "inputs": {
+                "positive": ["8", 0], "negative": ["8", 1], "seed": 1034019934533940,
+                "model": ["6", 0], "steps": 25, "cfg": 1, "sampler_name": "euler",
+                "scheduler": "simple", "denoise": 1,
+            }},
+            "6": {"class_type": "UNETLoader", "inputs": {"unet_name": "diffusion.safetensors"}},
+            "7": {"class_type": "VAELoader", "inputs": {"vae_name": "vae.safetensors"}},
+            "8": {"class_type": "TextEncodeQwenImage21", "inputs": {
+                "prompt": "把椅子往左挪", "negative_prompt": "",
+                "clip": ["9", 0], "vae": ["7", 0],
+            }},
+            "9": {"class_type": "CLIPLoader", "inputs": {"clip_name": "encoder.safetensors"}},
+        }
+        workflow = {"nodes": [{"widgets_values": ["画布上的文字"]}]}
+        fields = {"prompt": json.dumps(graph), "workflow": json.dumps(workflow)}
+        result = self.run_command(fields)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in ("正向提示词\n把椅子往左挪", "反向提示词\n（空）",
+                     "采样种子  1034019934533940", "步数  25", "CFG  1", "降噪强度  1",
+                     "采样器  euler", "调度器  simple", "扩散模型（#6）  diffusion.safetensors",
+                     "VAE（#7）  vae.safetensors", "文本编码器（#9）  encoder.safetensors"):
+            self.assertIn(line, result.stdout)
+        self.assertNotIn("widgets_values", result.stdout)
+        raw = self.run_command(fields, "--json")
+        self.assertEqual(json.loads(raw.stdout), {"prompt": graph, "workflow": workflow})
+
+    def test_multiple_samplers_follow_links(self):
+        graph = {
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "山间"}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "雾"}},
+            "5": {"class_type": "KSampler", "inputs": {
+                "positive": ["3", 0], "negative": ["4", 0], "seed": 0,
+            }},
+            "6": {"class_type": "KSamplerAdvanced", "inputs": {
+                "positive": ["4", 0], "negative": ["7", 1], "noise_seed": 12,
+            }},
+            "7": {"class_type": "CustomConditioning", "inputs": {"text": "内部备注"}},
+        }
+        result = self.run_command({"prompt": json.dumps(graph)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("采样种子  0\n\n正向提示词\n山间\n\n反向提示词\n雾", result.stdout)
+        self.assertIn("噪声种子  12\n\n正向提示词\n雾\n\n反向提示词\n节点 #7 的输出 1", result.stdout)
+
     def test_png_without_metadata(self):
         result = self.run_command({})
         self.assertEqual(result.returncode, 1)

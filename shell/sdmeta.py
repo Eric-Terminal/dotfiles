@@ -78,6 +78,72 @@ def read_metadata(path):
         return size, metadata
 
 
+def display_input(value):
+    if isinstance(value, list) and len(value) == 2:
+        return f"节点 #{value[0]} 的输出 {value[1]}"
+    return "（空）" if value == "" else str(value)
+
+
+# 同一编码节点可以同时输出正、负条件，字段取决于采样器连接的输出端口。
+TEXT_OUTPUTS = {
+    "CLIPTextEncode": ("text",),
+    "TextEncodeQwenImage21": ("prompt", "negative_prompt"),
+}
+
+
+def conditioning_text(graph, link):
+    if isinstance(link, list) and len(link) == 2:
+        node = graph.get(str(link[0]))
+        if isinstance(node, dict):
+            fields = TEXT_OUTPUTS.get(node.get("class_type"), ())
+            port = link[1]
+            if isinstance(port, int) and 0 <= port < len(fields):
+                inputs = node.get("inputs", {})
+                if fields[port] in inputs:
+                    return display_input(inputs[fields[port]])
+    return display_input(link)
+
+
+def print_comfy_graph(graph):
+    samplers = []
+    encoders = []
+    for node_id, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        kind = node.get("class_type")
+        inputs = node.get("inputs", {})
+        if kind in ("KSampler", "KSamplerAdvanced"):
+            samplers.append((node_id, kind, inputs))
+        if kind in TEXT_OUTPUTS:
+            encoders.append((node_id, kind, inputs))
+        # 列出各加载节点及其编号，多模型工作流可以和采样器的模型输入对应。
+        for key, label in (("unet_name", "扩散模型"), ("ckpt_name", "Checkpoint"),
+                           ("clip_name", "文本编码器"), ("vae_name", "VAE"),
+                           ("lora_name", "LoRA")):
+            if key in inputs:
+                print(f"{label}（#{node_id}）  {display_input(inputs[key])}")
+
+    for node_id, kind, inputs in samplers:
+        print(f"\n{kind} #{node_id}")
+        for key, label in (("model", "模型输入"), ("seed", "采样种子"), ("noise_seed", "噪声种子"),
+                           ("steps", "步数"), ("cfg", "CFG"), ("sampler_name", "采样器"),
+                           ("scheduler", "调度器"), ("denoise", "降噪强度"),
+                           ("start_at_step", "起始步"), ("end_at_step", "结束步")):
+            if key in inputs:
+                print(f"{label}  {display_input(inputs[key])}")
+        for key, label in (("positive", "正向提示词"), ("negative", "反向提示词")):
+            if key in inputs:
+                print(f"\n{label}\n{conditioning_text(graph, inputs[key])}")
+
+    if not samplers:
+        # 没有可识别的采样器时，只标注文本的来源，不推断正反用途。
+        for node_id, kind, inputs in encoders:
+            for field in TEXT_OUTPUTS[kind]:
+                if field in inputs:
+                    print(f"\n{kind} #{node_id} · {field}\n{display_input(inputs[field])}")
+        print("\n使用 --json 查看完整节点记录。")
+
+
 def print_summary(size, metadata):
     print(f"分辨率  {size[0]} × {size[1]}")
     if "parameters" in metadata:
@@ -102,6 +168,9 @@ def print_summary(size, metadata):
     # 每个采样节点单独报告，多次采样时不能用最后一个种子覆盖前面的值。
     graph = metadata.get("prompt")
     if isinstance(graph, dict):
+        if not isinstance(data, dict) and "parameters" not in metadata:
+            print_comfy_graph(graph)
+            return
         for node_id, node in graph.items():
             if not isinstance(node, dict):
                 continue
@@ -117,8 +186,10 @@ def print_summary(size, metadata):
             if key in data:
                 print(f"\n{label}\n{data[key]}")
     elif "parameters" not in metadata:
-        # 纯 ComfyUI 工作流可能含自定义节点，完整展示其原始连接与文本。
-        print(json.dumps(metadata, ensure_ascii=False, indent=2))
+        if isinstance(graph, str):
+            print(f"\n提示词\n{graph}")
+        if "workflow" in metadata:
+            print("\n使用 --json 查看完整工作流。")
 
 
 def main():
