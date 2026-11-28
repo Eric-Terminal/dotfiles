@@ -81,6 +81,7 @@ alias la='ls -A'
 alias l='ls -CF'
 alias cx='codex'
 alias cc='claude'
+alias sdmeta='python3 "$HOME/dotfiles/shell/sdmeta.py"'
 
 # 分别保留传统 ASCII 风格和支持等比缩放的彩色块风格。
 alias ascii-play='CACA_DRIVER=ncurses mplayer -really-quiet -vo caca'
