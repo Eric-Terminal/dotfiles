@@ -21,8 +21,45 @@ class StripTest(unittest.TestCase):
         self.source = Path(directory.name) / "带空格的 动画.png"
         self.output = self.source.with_suffix(".stripped.png")
 
-    def run_command(self):
-        return subprocess.run([sys.executable, SCRIPT, self.source], capture_output=True, text=True)
+    def run_command(self, path=None):
+        return subprocess.run([sys.executable, SCRIPT, path or self.source], capture_output=True, text=True)
+
+    def test_批量处理当前层并跳过已有副本(self):
+        root = self.source.parent
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+        pixels = chunk(b"IDAT", zlib.compress(bytes(2))) + chunk(b"IEND", b"")
+        original = SIGNATURE + header + chunk(b"tEXt", b"note\0sample") + pixels
+        upper = root / "另一 张.PNG"
+        nested = root / "子目录"
+        nested.mkdir()
+        for path in (self.source, upper, nested / "图片.png"):
+            path.write_bytes(original)
+        (root / "说明.txt").write_text("保留")
+        result = self.run_command(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("已生成 2", result.stdout)
+        for path in (self.source, upper):
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(path.with_suffix(".stripped.png").read_bytes(), SIGNATURE + header + pixels)
+        self.assertEqual(list(nested.iterdir()), [nested / "图片.png"])
+        self.output.write_bytes(b"existing")
+        result = self.run_command(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("已有副本 2", result.stdout)
+        self.assertEqual(self.output.read_bytes(), b"existing")
+        self.assertFalse(list(root.glob("*.stripped.stripped.png")))
+
+    def test_坏图单独报错且继续处理其余图片(self):
+        root = self.source.parent
+        (root / "0.png").write_bytes(b"invalid")
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+        self.source.write_bytes(SIGNATURE + header + chunk(b"IDAT", zlib.compress(bytes(2))) + chunk(b"IEND", b""))
+        result = self.run_command(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("0.png", result.stderr)
+        self.assertIn("已生成 1，已有副本 0，失败 1", result.stdout)
+        self.assertFalse((root / "0.stripped.png").exists())
+        self.assertTrue(self.output.is_file())
 
     def test_only_keeps_image_transparency_and_animation(self):
         header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))

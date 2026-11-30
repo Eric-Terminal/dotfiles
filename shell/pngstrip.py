@@ -2,6 +2,7 @@
 
 import argparse
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -57,27 +58,61 @@ def copy_image(source, target):
             return  # 文件尾部还可能附带私有数据，只复制 PNG 数据流。
 
 
+def strip_file(image, output):
+    with image.open("rb") as source:
+        target = output.open("xb")
+        try:
+            with target:
+                copy_image(source, target)
+        except BaseException:
+            # 只有独占创建成功后才清理，以免删掉原有副本。
+            output.unlink()
+            raise
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", metavar="图片.png", type=Path)
-    args = parser.parse_args()
-    try:
-        with args.image.open("rb") as source:
-            output = args.image.with_name(args.image.stem + ".stripped.png")
-            target = output.open("xb")
-            try:
-                with target:
-                    copy_image(source, target)
-            except BaseException:
-                # 只有独占创建成功后才清理，以免删掉原有副本。
-                output.unlink()
-                raise
-    except FileExistsError:
-        parser.exit(1, f"pngstrip：副本已存在：{output}\n")
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"pngstrip：{error}\n")
-    print(output)
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="示例：pngstrip .  批量处理当前目录，已有副本会跳过。"
+    )
+    parser.add_argument("image", metavar="图片或目录", type=Path,
+                        help="单张 PNG 或包含 PNG 的目录，只处理指定目录这一层")
+    path = parser.parse_args().image
+    batch = path.is_dir()
+    if batch:
+        try:
+            images = sorted(
+                p for p in path.iterdir()
+                if p.suffix.lower() == ".png" and not p.name.lower().endswith(".stripped.png")
+                and p.is_file()
+            )
+        except OSError as error:
+            parser.exit(1, f"pngstrip：{error}\n")
+    else:
+        images = [path]
+
+    written = skipped = failed = 0
+    for image in images:
+        output = image.with_name(image.stem + ".stripped.png")
+        try:
+            strip_file(image, output)
+        except FileExistsError:
+            if not batch:
+                parser.exit(1, f"pngstrip：副本已存在：{output}\n")
+            if output.is_file():
+                skipped += 1
+            else:
+                print(f"pngstrip：副本路径已被占用：{output}", file=sys.stderr)
+                failed += 1
+        except (OSError, ValueError) as error:
+            print(f"pngstrip：{image}：{error}", file=sys.stderr)
+            failed += 1
+        else:
+            print(output)
+            written += 1
+    if batch:
+        print(f"已生成 {written}，已有副本 {skipped}，失败 {failed}")
+    return int(failed > 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
