@@ -108,6 +108,119 @@ class MetadataTest(unittest.TestCase):
         self.assertIn("采样种子  0\n\n正向提示词\n山间\n\n反向提示词\n雾", result.stdout)
         self.assertIn("噪声种子  12\n\n正向提示词\n雾\n\n反向提示词\n节点 #7 的输出 1", result.stdout)
 
+    def test_separate_prompt_nodes_and_shared_samplers(self):
+        """不同编号的采样器可以共用外接文本，改接条件后按实际端口重新判断正负。"""
+        graph = {
+            "8:3": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "海边\n日出 ☀"}},
+            "9": {"class_type": "PrimitiveString", "inputs": {"value": "水印"}},
+            "12": {"class_type": "CLIPTextEncode", "inputs": {"text": ["8:3", 0]}},
+            "13": {"class_type": "CLIPTextEncode", "inputs": {"text": [9, 0]}},
+            "29": {"class_type": "KSamplerAdvanced", "inputs": {"positive": ["12", 0], "negative": ["13", 0]}},
+            "38": {"class_type": "KSamplerAdvanced", "inputs": {"positive": ["13", 0], "negative": ["12", 0]}},
+            "55": {"class_type": "PrimitiveString", "inputs": {"value": "未连接的文字"}},
+        }
+        result = self.run_command({"prompt": json.dumps(graph)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("#29\n\n正向提示词\n海边\n日出 ☀\n\n反向提示词\n水印", result.stdout)
+        self.assertIn("#38\n\n正向提示词\n水印\n\n反向提示词\n海边\n日出 ☀", result.stdout)
+        self.assertNotIn("未连接的文字", result.stdout)
+
+    def test_nested_strings_switch_and_reference(self):
+        """沿开关已选分支和参考条件追溯，保留连接符、原换行与空字符串。"""
+        graph = {
+            "1": {"class_type": "PrimitiveBoolean", "inputs": {"value": False}},
+            "2": {"class_type": "ComfySwitchNode", "inputs": {
+                "on_false": "雪山", "on_true": "闲置分支", "switch": ["1", 0]}},
+            "3": {"class_type": "PrimitiveString", "inputs": {"value": "\n"}},
+            "4": {"class_type": "StringConcatenate", "inputs": {
+                "string_a": ["2", 0], "string_b": "初晴", "delimiter": ["3", 0]}},
+            "5": {"class_type": "StringConcatenate", "inputs": {"string_a": "", "string_b": ["4", 0]}},
+            "6": {"class_type": "TextEncodeMOSSImageEdit", "inputs": {"prompt": ["5", 0], "images": ["8", 0]}},
+            "7": {"class_type": "ReferenceLatent", "inputs": {"conditioning": ["6", 0], "latent": ["8", 0]}},
+            "8": {"class_type": "LoadImage", "inputs": {"image": "不应出现.png"}},
+            "9": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["7", 0]}},
+            "10": {"class_type": "SamplerCustom", "inputs": {"positive": ["7", 0], "negative": ["9", 0]}},
+        }
+        result = self.run_command({"prompt": json.dumps(graph)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("正向提示词\n雪山\n初晴\n\n反向提示词\n（条件已清零）", result.stdout)
+        self.assertNotIn("闲置分支", result.stdout)
+        self.assertNotIn("不应出现", result.stdout)
+
+    def test_average_and_multi_output_conditioning(self):
+        """混合显示两路及权重，ControlNet 之后仍按输出端口区分条件。"""
+        graph = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "水彩"}},
+            "2": {"class_type": "TextEncodeQwenImage21", "inputs": {"prompt": "工笔", "negative_prompt": "模糊"}},
+            "3": {"class_type": "ConditioningAverage", "inputs": {
+                "conditioning_to": ["1", 0], "conditioning_from": ["2", 0], "conditioning_to_strength": 0.7}},
+            "4": {"class_type": "ControlNetApplyAdvanced", "inputs": {"positive": ["3", 0], "negative": ["2", 1]}},
+            "5": {"class_type": "CFGGuider", "inputs": {"positive": ["4", 0], "negative": ["4", 1]}},
+            "6": {"class_type": "SamplerCustomAdvanced", "inputs": {"guider": ["5", 0]}},
+        }
+        result = self.run_command({"prompt": json.dumps(graph)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("正向提示词\n【A · 0.7】\n水彩\n【B · 0.3】\n工笔", result.stdout)
+        self.assertIn("反向提示词\n模糊", result.stdout)
+
+    def test_custom_ports_use_layout_but_never_widget_text(self):
+        """陌生节点可从同名画布端口解析，画布内的残留文本不能覆盖真实运行图。"""
+        graph = {
+            "3": {"class_type": "DualEncoder", "inputs": {"positive": "春分", "negative": "文字"}},
+            "4": {"class_type": "PaintEngine", "inputs": {"positive": ["3", 1], "negative": ["3", 0]}},
+        }
+        workflow = {"nodes": [{"id": 3, "type": "DualEncoder", "widgets_values": ["过期"],
+                               "outputs": [{"name": "negative"}, {"name": "positive"}]}]}
+        result = self.run_command({"prompt": json.dumps(graph), "workflow": json.dumps(workflow)})
+        self.assertIn("正向提示词\n春分\n\n反向提示词\n文字", result.stdout)
+        self.assertNotIn("过期", result.stdout)
+
+    def test_custom_candidates_and_cycles(self):
+        """未知变换只列候选输入，循环、错误端口和缺失节点均保留引用。"""
+        graph = {
+            "a": {"class_type": "CustomTransform", "inputs": {
+                "source": ["b", 0], "extra_note": "无关备注", "filename": "x.png"}},
+            "b": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "花园"}},
+            "c": {"class_type": "Reroute", "inputs": {"": ["d", 0]}},
+            "d": {"class_type": "Reroute", "inputs": {"": ["c", 0]}},
+            "e": {"class_type": "KSampler", "inputs": {"positive": ["a", 0], "negative": ["c", 0]}},
+            "f": {"class_type": "KSampler", "inputs": {"positive": ["b", 2], "negative": ["missing", 0]}},
+        }
+        workflow = {"nodes": [{"id": "a", "type": "CustomTransform", "inputs": [
+            {"name": "source", "type": "STRING"}, {"name": "extra_note", "type": "STRING"}]}]}
+        result = self.run_command({"prompt": json.dumps(graph), "workflow": json.dumps(workflow)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for text in ("候选输入", "花园", "节点 #c 的输出 0", "节点 #b 的输出 2", "节点 #missing 的输出 0"):
+            self.assertIn(text, result.stdout)
+        self.assertNotIn("无关备注", result.stdout)
+        self.assertNotIn("x.png", result.stdout)
+
+    def test_custom_chain_without_canvas(self):
+        """没有画布也能通过上游类型辨认非标准输入，保留两个编码通道的来源。"""
+        graph = {
+            "a": {"class_type": "CLIPTextEncodeFlux", "inputs": {"clip_l": "短句", "t5xxl": "长句"}},
+            "b": {"class_type": "OtherPlugin", "inputs": {"branch_x": ["a", 0], "tag": "备注"}},
+            "c": {"class_type": "BasicGuider", "inputs": {"conditioning": ["b", 0]}},
+        }
+        result = self.run_command({"prompt": json.dumps(graph)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for text in ("候选输入", "branch_x", "【clip_l】\n短句", "【t5xxl】\n长句"):
+            self.assertIn(text, result.stdout)
+        self.assertNotIn("备注", result.stdout)
+
+    def test_canvas_only_reconstructs_links(self):
+        """只有画布时标明来源，支持两种连线格式，连线优先于控件默认值。"""
+        workflow = {"nodes": [
+            {"id": 1, "type": "PrimitiveStringMultiline", "widgets_values": ["湖泊"]},
+            {"id": 2, "type": "CLIPTextEncode", "widgets_values": ["旧词"], "inputs": [{"name": "text", "link": 7}]},
+            {"id": 3, "type": "KSampler", "inputs": [{"name": "positive", "link": 8}]},
+        ], "links": [[7, 1, 0, 2, 0, "STRING"], {"id": 8, "origin_id": 2, "origin_slot": 0}]}
+        result = self.run_command({"workflow": json.dumps(workflow)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("只有画布记录", result.stdout)
+        self.assertIn("正向提示词\n湖泊", result.stdout)
+        self.assertNotIn("旧词", result.stdout)
+
     def test_png_without_metadata(self):
         result = self.run_command({})
         self.assertEqual(result.returncode, 1)
