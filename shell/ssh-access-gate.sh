@@ -98,15 +98,19 @@ if [ -n "$SSH_TTY" ]; then
             break
         fi
 
-        printf -v countdown 'Authentication successful. Waiting for host authorization (timeout in %2ds)...' "$i"
-        printf '%s\r%s%s' "$redraw" "$countdown" "$line_end"
+        # 留出最后一列，避免终端自动折行后将倒计时滚入历史记录。
+        columns=$(tput cols)
+        printf -v remaining '%2ds' "$i"
+        for countdown in \
+            "Authentication successful. Waiting for host authorization (timeout in $remaining)..." \
+            "Waiting for host authorization ($remaining)" \
+            "Awaiting approval ($remaining)" \
+            "Waiting $remaining" "$remaining"; do
+            (( ${#countdown} < columns )) && break
+        done
 
-        # 倒计时使用定宽英文，窄屏折行时须回到整段提示的第一行。
-        if [[ -n "$line_end" && -z "$redraw" ]]; then
-            columns=$(tput cols)
-            (( columns > 0 )) || columns=${#countdown}
-            printf -v redraw '\033[%dA' "$(( (${#countdown} + columns - 1) / columns ))"
-        fi
+        printf '%s\r\033[K%s%s' "$redraw" "$countdown" "$line_end"
+        [[ -n "$line_end" ]] && redraw=$'\033[A'
         sleep 1
     done
 

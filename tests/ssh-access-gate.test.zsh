@@ -80,15 +80,20 @@ gate "$ip" ALLOW "sh -c 'true' ; $command_line"
 profile_alert "${record/$ip/192.0.2.56}"
 [[ "$(tail -1 "$temp_dir/alerts")" == "192.0.2.56、$ip" ]]
 
-# Mosh 按行读取 SSH 输出。第二次更新要覆盖整段英文提示，包括窄屏上的折行。
-expected='Authentication successful. Waiting for host authorization (timeout in 30s)...'
-for width in 80 40; do
-  cursor_up=$'\033[1A\r'
-  [[ "$width" == 40 ]] && cursor_up=$'\033[2A\r'
+# Mosh 按行读取 SSH 输出。每次更新都应覆盖上一行，提示本身不能折行。
+for width in 80 40 32 20 10; do
+  case "$width" in
+    80) expected='Authentication successful. Waiting for host authorization (timeout in 30s)...' ;;
+    40) expected='Waiting for host authorization (30s)' ;;
+    32) expected='Awaiting approval (30s)' ;;
+    20) expected='Waiting 30s' ;;
+    10) expected='30s' ;;
+  esac
   gate "$ip" ALLOW "$command_line" /dev/ttys001 "$width" </dev/null | {
     IFS= read -r first
     IFS= read -r second
-    if [[ ! -e "$temp_dir/answered-$width" && "$first" == *$'\r'"$expected" && "$second" == "$cursor_up${expected/30s/29s}" ]]; then
+    if [[ ! -e "$temp_dir/answered-$width" && ${#expected} -lt width &&
+          "$first" == *$'\r\033[K'"$expected" && "$second" == $'\033[A\r\033[K'"${expected/30s/29s}" ]]; then
       touch "$temp_dir/refreshed-$width"
     fi
     # 等门禁退出再清理临时目录，避免提前移除模拟命令。
@@ -99,5 +104,12 @@ for width in 80 40; do
     exit 1
   }
 done
+
+# 普通 SSH 用回车原地刷新，不能向上移动光标或在两次更新之间换行。
+ssh_output=$(gate "$ip" ALLOW true /dev/ttys001 32 </dev/null)
+[[ "$ssh_output" == *$'\r\033[KAwaiting approval (30s)\r\033[KAwaiting approval (29s)'* ]] || {
+  print -u2 '普通 SSH 在窄屏上未能原地刷新倒计时。'
+  exit 1
+}
 
 print 'SSH 门禁和 Mosh 登录提醒测试通过。'
