@@ -86,6 +86,11 @@ if [ -n "$SSH_TTY" ]; then
     # 隐藏光标
     tput civis
     redraw=''
+    line_end=''
+    # Mosh 按行转发 SSH 输出，每秒换行才能在审批期间看到倒计时。
+    if [[ "$SSH_ORIGINAL_COMMAND" =~ $mosh_start ]]; then
+        line_end=$'\n'
+    fi
 
     for (( i=30; i>0; i-- )); do
         # 检查弹窗进程是否已经结束
@@ -93,12 +98,14 @@ if [ -n "$SSH_TTY" ]; then
             break
         fi
 
-        # Mosh 按行转发 SSH 输出。每秒换行让客户端立即显示，下一次回到上一行覆盖。
-        if [[ "$SSH_ORIGINAL_COMMAND" =~ $mosh_start ]]; then
-            printf '%s\r等待主机授权，%2d 秒后自动放行\n' "$redraw" "$i"
-            redraw=$'\033[A'
-        else
-            printf "\rAuthentication successful. Waiting for host authorization (timeout in %2ds)..." "$i"
+        printf -v countdown 'Authentication successful. Waiting for host authorization (timeout in %2ds)...' "$i"
+        printf '%s\r%s%s' "$redraw" "$countdown" "$line_end"
+
+        # 倒计时使用定宽英文，窄屏折行时须回到整段提示的第一行。
+        if [[ -n "$line_end" && -z "$redraw" ]]; then
+            columns=$(tput cols)
+            (( columns > 0 )) || columns=${#countdown}
+            printf -v redraw '\033[%dA' "$(( (${#countdown} + columns - 1) / columns ))"
         fi
         sleep 1
     done
