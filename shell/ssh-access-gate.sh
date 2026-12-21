@@ -24,19 +24,20 @@ if [[ "$CURRENT_USER" != "eric" ]]; then
     exit 0
 fi
 
+# 官方客户端查询远端地址时会在命令前加一段 sh -c。
+mosh_command="(^|;[[:space:]]*)(/opt/homebrew/bin/)?mosh-server([[:space:]]+|$)"
+mosh_start="${mosh_command}('new'|new)([[:space:]]|$)"
+
 start_session() {
     if [[ -z "$SSH_ORIGINAL_COMMAND" ]]; then
         exec "$SHELL" -l
     fi
 
     # sshd 的非登录 shell 不读 .zprofile。只为 mosh-server 补充 Homebrew 路径。
-    # 官方客户端查询远端地址时会在命令前加一段 sh -c。
-    local mosh_command="(^|;[[:space:]]*)(/opt/homebrew/bin/)?mosh-server([[:space:]]+|$)"
     if [[ "$SSH_ORIGINAL_COMMAND" =~ $mosh_command ]]; then
         export PATH="$PATH:/opt/homebrew/bin"
 
         # 无伪终端的 SSH 连接可能不出现在 last 中。只记录最近一次放行的会话启动请求。
-        local mosh_start="${mosh_command}('new'|new)([[:space:]]|$)"
         if [[ "$1" == remote && "$SSH_ORIGINAL_COMMAND" =~ $mosh_start ]]; then
             local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}" pending
             if mkdir -p "$cache_dir" && pending=$(mktemp "$cache_dir/etos-mosh-login.XXXXXX"); then
@@ -84,6 +85,7 @@ AS_PID=$!
 if [ -n "$SSH_TTY" ]; then
     # 隐藏光标
     tput civis
+    redraw=''
 
     for (( i=30; i>0; i-- )); do
         # 检查弹窗进程是否已经结束
@@ -91,16 +93,20 @@ if [ -n "$SSH_TTY" ]; then
             break
         fi
 
-        # 覆盖输出当前倒计时
-        printf "\rAuthentication successful. Waiting for host authorization (timeout in %2ds)..." "$i"
+        # Mosh 按行转发 SSH 输出。每秒换行让客户端立即显示，下一次回到上一行覆盖。
+        if [[ "$SSH_ORIGINAL_COMMAND" =~ $mosh_start ]]; then
+            printf '%s\r等待主机授权，%2d 秒后自动放行\n' "$redraw" "$i"
+            redraw=$'\033[A'
+        else
+            printf "\rAuthentication successful. Waiting for host authorization (timeout in %2ds)..." "$i"
+        fi
         sleep 1
     done
 
     # 兜底等待：弥补 osascript 启动延迟带来的时间差
     wait $AS_PID 2>/dev/null
 
-    # 换行并恢复光标
-    echo ""
+    [[ -n "$redraw" ]] || echo ""
     tput cnorm
 else
     # 非交互式环境等待进程结束
