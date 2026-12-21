@@ -17,22 +17,33 @@ if [[ "$OSTYPE" == darwin* && -o interactive && -z "${SSH_CONNECTION:-}" && -z "
     '
   )
 
-  if [[ -n "$ssh_remote_login" ]]; then
-    ssh_alert_dir="${XDG_CACHE_HOME:-$HOME/.cache}"
-    ssh_alert_state="$ssh_alert_dir/etos-ssh-login-alert"
-    ssh_remote_from=$(awk '{ print $3 }' <<< "$ssh_remote_login")
+  ssh_alert_dir="${XDG_CACHE_HOME:-$HOME/.cache}"
+  ssh_alert_state="$ssh_alert_dir/etos-ssh-login-alert"
+  mosh_pending="$ssh_alert_dir/etos-mosh-login"
+  # 同一次连接也可能出现在 last 中，按来源合并后只提醒一次。
+  typeset -aU ssh_sources=()
+  if [[ -n "$ssh_remote_login" && ( ! -r "$ssh_alert_state" || "$(<"$ssh_alert_state")" != "$ssh_remote_login" ) ]]; then
+    ssh_sources+=("$(awk '{ print $3 }' <<< "$ssh_remote_login")")
+  fi
+  # 同时打开多个窗口时只由一个窗口取走提醒，避免误删随后到达的新记录。
+  if [[ -f "$mosh_pending" ]] && mv "$mosh_pending" "$mosh_pending.$$" 2>/dev/null; then
+    ssh_sources+=("$(<"$mosh_pending.$$")")
+    rm -f "$mosh_pending.$$"
+  fi
 
-    mkdir -p "$ssh_alert_dir"
-    if [[ ! -r "$ssh_alert_state" || "$(cat "$ssh_alert_state")" != "$ssh_remote_login" ]]; then
-      print -P "%F{red}%B警报：SSH 检测到非本机登录。来源：$ssh_remote_from%b%f"
-      osascript \
-        -e 'on run argv' \
-        -e 'display alert "SSH 检测到非本机登录" message ("来源：" & item 1 of argv) as critical' \
-        -e 'end run' \
-        "$ssh_remote_from" >/dev/null
+  if (( ${#ssh_sources} )); then
+    ssh_remote_from="${(j:、:)ssh_sources}"
+    print -P "%F{red}%B警报：SSH 检测到非本机登录。来源：$ssh_remote_from%b%f"
+    osascript \
+      -e 'on run argv' \
+      -e 'display alert "SSH 检测到非本机登录" message ("来源：" & item 1 of argv) as critical' \
+      -e 'end run' \
+      "$ssh_remote_from" >/dev/null
+    if [[ -n "$ssh_remote_login" ]]; then
+      mkdir -p "$ssh_alert_dir"
       print -r -- "$ssh_remote_login" > "$ssh_alert_state"
     fi
   fi
 
-  unset ssh_remote_login ssh_remote_from ssh_alert_dir ssh_alert_state
+  unset ssh_remote_login ssh_remote_from ssh_alert_dir ssh_alert_state ssh_sources mosh_pending
 fi

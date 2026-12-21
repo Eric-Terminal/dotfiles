@@ -24,14 +24,32 @@ if [[ "$CURRENT_USER" != "eric" ]]; then
     exit 0
 fi
 
-# 回环地址白名单放行
-if [[ "$REMOTE_IP" == "127.0.0.1" || "$REMOTE_IP" == "::1" ]]; then
-    if [ -n "$SSH_ORIGINAL_COMMAND" ]; then
-        exec "$SHELL" -c "$SSH_ORIGINAL_COMMAND"
-    else
+start_session() {
+    if [[ -z "$SSH_ORIGINAL_COMMAND" ]]; then
         exec "$SHELL" -l
     fi
-    exit 0
+
+    # sshd 的非登录 shell 不读 .zprofile。只为 mosh-server 补充 Homebrew 路径。
+    # 官方客户端查询远端地址时会在命令前加一段 sh -c。
+    local mosh_command="(^|;[[:space:]]*)(/opt/homebrew/bin/)?mosh-server([[:space:]]+|$)"
+    if [[ "$SSH_ORIGINAL_COMMAND" =~ $mosh_command ]]; then
+        export PATH="$PATH:/opt/homebrew/bin"
+
+        # 无伪终端的 SSH 连接可能不出现在 last 中。只记录最近一次放行的会话启动请求。
+        local mosh_start="${mosh_command}('new'|new)([[:space:]]|$)"
+        if [[ "$1" == remote && "$SSH_ORIGINAL_COMMAND" =~ $mosh_start ]]; then
+            local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}" pending
+            if mkdir -p "$cache_dir" && pending=$(mktemp "$cache_dir/etos-mosh-login.XXXXXX"); then
+                printf '%s\n' "$REMOTE_IP" > "$pending" && mv -f "$pending" "$cache_dir/etos-mosh-login"
+            fi
+        fi
+    fi
+    exec "$SHELL" -c "$SSH_ORIGINAL_COMMAND"
+}
+
+# 回环地址白名单放行
+if [[ "$REMOTE_IP" == "127.0.0.1" || "$REMOTE_IP" == "::1" ]]; then
+    start_session local
 fi
 
 # AppleScript 弹窗认证逻辑
@@ -102,12 +120,7 @@ if [[ "$RESULT" == "ALLOW" ]]; then
         echo "Access granted."
     fi
 
-    if [ -n "$SSH_ORIGINAL_COMMAND" ]; then
-        exec "$SHELL" -c "$SSH_ORIGINAL_COMMAND"
-    else
-        exec "$SHELL" -l
-    fi
-
+    start_session remote
 else
 
     # 拒绝与封禁逻辑
