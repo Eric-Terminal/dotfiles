@@ -1,6 +1,6 @@
 # Eric-Terminal 的 dotfiles
 
-这是 Eric-Terminal 的 macOS 个人配置仓库，只纳管最核心的 shell 和 Git 配置。
+这是 Eric-Terminal 的 macOS 个人配置仓库，管理常用的 shell、Git 和 tmux 配置。
 
 ## 已纳管
 
@@ -8,6 +8,7 @@
 - `.zprofile`
 - `.p10k.zsh`
 - `.gitconfig`
+- `.tmux.conf`
 
 ## 本机私有文件
 
@@ -27,6 +28,7 @@ ln -sf "$PWD/.zshrc" "$HOME/.zshrc"
 ln -sf "$PWD/.zprofile" "$HOME/.zprofile"
 ln -sf "$PWD/.p10k.zsh" "$HOME/.p10k.zsh"
 ln -sf "$PWD/.gitconfig" "$HOME/.gitconfig"
+ln -sf "$PWD/.tmux.conf" "$HOME/.tmux.conf"
 ```
 
 执行前建议先备份原文件。
