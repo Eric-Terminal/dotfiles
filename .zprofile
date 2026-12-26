@@ -1,3 +1,5 @@
+[[ -f "$HOME/.zprofile.local" ]] && source "$HOME/.zprofile.local"
+
 [[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
 # Created by `pipx` on 2025-04-15 17:46:49

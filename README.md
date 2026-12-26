@@ -14,8 +14,9 @@
 
 以下文件只放在本机，不提交仓库：
 
-- `~/.zshrc.local`：API Key、Token、私有代理、账号 ID、本机项目 alias
-- `~/.gitconfig.local`：本机网络、私有账号、临时覆盖项
+- `~/.zprofile.local`：登录时加载的本机工具路径，非交互式登录也会读取
+- `~/.zshrc.local`：交互式终端使用的工具配置、API Key、Token、私有代理、账号 ID、本机项目 alias
+- `~/.gitconfig.local`：依赖本机路径的 Git 别名、本机网络、私有账号、临时覆盖项
 
 它们由正式配置读取，但不会进入 Git。
 
