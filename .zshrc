@@ -122,7 +122,7 @@ export PATH=$PATH:$GOPATH/bin
 
 [[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
 export NODE_NO_WARNINGS=1
-export GPG_TTY=$(tty)
+export GPG_TTY=$TTY
 
 # CLOUDFLARE_API_TOKEN 放在 ~/.zshrc.local
 # CLOUDFLARE_ACCOUNT_ID 放在 ~/.zshrc.local
