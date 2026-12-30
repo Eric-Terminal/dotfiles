@@ -12,9 +12,18 @@ gate_log="$temp_dir/.local/state/etos/ssh-access-gate.log"
 # 不弹真实窗口、不改防火墙，也不启动实际的 UDP 服务。
 cat > "$temp_dir/bin/osascript" <<'EOF'
 #!/bin/sh
+case "$*" in
+  *"System Events"*)
+    echo "禁止委托给单例 System Events，以免并发嵌套模态栈错位" >&2
+    exit 2
+    ;;
+esac
+if [ -n "${OSASCRIPT_PID_FILE:-}" ]; then
+  echo "$$" > "$OSASCRIPT_PID_FILE"
+fi
 if [ -n "$SSH_TTY" ]; then
   # 门禁里的 sleep 已被替换，让弹窗保持到倒计时输出之后。
-  /bin/sleep 1
+  /bin/sleep "${OSASCRIPT_HOLD_SEC:-1}"
   touch "$HOME/answered-$COLUMNS"
 fi
 echo "$REPLY_FOR_TEST"
@@ -38,11 +47,16 @@ elif [ "$1" = "-r" ]; then
   echo "  \"HIDIdleTime\" = ${MOCK_HID_IDLE_NS:-12000000000}"
 fi
 EOF
+cat > "$temp_dir/bin/python3" <<'EOF'
+#!/bin/sh
+echo "${MOCK_INPUT_IDLE_SEC:-3600}s ${MOCK_CURSOR_IDLE_SEC:-12}s"
+EOF
 chmod +x "$temp_dir"/bin/*
 
 gate() {
   env -i HOME="$temp_dir" XDG_CACHE_HOME="$temp_dir/cache" TMPDIR="$temp_dir/tmp" SHELL=/bin/zsh \
     MOCK_SCREEN_LOCKED="${MOCK_SCREEN_LOCKED:-0}" MOCK_HID_IDLE_NS="${MOCK_HID_IDLE_NS:-12000000000}" \
+    MOCK_INPUT_IDLE_SEC="${MOCK_INPUT_IDLE_SEC:-3600}" MOCK_CURSOR_IDLE_SEC="${MOCK_CURSOR_IDLE_SEC:-12}" \
     PATH="$temp_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" SSH_CLIENT="$1 54321 22" \
     REPLY_FOR_TEST="$2" SSH_ORIGINAL_COMMAND="$3" SSH_TTY="${4:-}" TERM=xterm-256color COLUMNS="${5:-80}" \
     "$repo/shell/ssh-access-gate.sh"
@@ -126,9 +140,9 @@ ssh_output=$(gate "$ip" ALLOW true /dev/ttys001 32 </dev/null)
   exit 1
 }
 
-# 审计日志应区分无人超时与本机人工点击，并记录锁屏状态、键鼠空闲时间且不遗留临时文件。
-MOCK_SCREEN_LOCKED=1 MOCK_HID_IDLE_NS=900000000000 gate "$ip" TIMEOUT_ALLOW 'true'
-MOCK_SCREEN_LOCKED=0 MOCK_HID_IDLE_NS=24000000000 gate "$ip" MANUAL_ALLOW 'true'
+# 审计日志应区分无人超时与本机人工点击，拆分真实键鼠点击（input_idle）与防休眠移鼠（cursor_idle）。
+MOCK_SCREEN_LOCKED=1 MOCK_INPUT_IDLE_SEC=7200 MOCK_CURSOR_IDLE_SEC=900 gate "$ip" TIMEOUT_ALLOW 'true'
+MOCK_SCREEN_LOCKED=0 MOCK_INPUT_IDLE_SEC=10800 MOCK_CURSOR_IDLE_SEC=24 gate "$ip" MANUAL_ALLOW 'true'
 
 [[ -f "$gate_log" && "$(stat -f '%Lp' "$gate_log")" == "600" ]] || {
   print -u2 '门禁审计日志未创建或权限不是 600。'
@@ -137,24 +151,32 @@ MOCK_SCREEN_LOCKED=0 MOCK_HID_IDLE_NS=24000000000 gate "$ip" MANUAL_ALLOW 'true'
 log_contents=$(<"$gate_log")
 [[ "$log_contents" == *$'decision=MANUAL_DENY\tuser=eric\tip=192.0.2.12'* &&
    "$log_contents" == *$'decision=LOCAL_ALLOW\tuser=eric\tip=127.0.0.1\telapsed=0s'* &&
-   "$log_contents" == *$'decision=TIMEOUT_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=locked\thid_idle=900s\tmode=command\tcmd=true'* &&
-   "$log_contents" == *$'decision=MANUAL_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=unlocked\thid_idle=24s\tmode=command\tcmd=true'* ]] || {
+   "$log_contents" == *$'decision=TIMEOUT_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=locked\tinput_idle=7200s\tcursor_idle=900s\tmode=command\tcmd=true'* &&
+   "$log_contents" == *$'decision=MANUAL_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=unlocked\tinput_idle=10800s\tcursor_idle=24s\tmode=command\tcmd=true'* ]] || {
   print -u2 '门禁审计日志字段不符合预期。'
   exit 1
 }
 
-# 客户端在审批中途断开时应清理临时文件并记录 CLIENT_ABORT。
+# 客户端在审批中途断开时应同步销毁独立弹窗子进程、清理临时文件并记录 CLIENT_ABORT。
+dialog_pid_file="$temp_dir/dialog.pid"
 (
   exec env -i HOME="$temp_dir" XDG_CACHE_HOME="$temp_dir/cache" TMPDIR="$temp_dir/tmp" SHELL=/bin/zsh \
+    OSASCRIPT_PID_FILE="$dialog_pid_file" OSASCRIPT_HOLD_SEC=10 \
     PATH="$temp_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" SSH_CLIENT="$ip 54321 22" \
     REPLY_FOR_TEST="ALLOW" SSH_ORIGINAL_COMMAND="true" SSH_TTY="/dev/ttys001" TERM=xterm-256color COLUMNS=80 \
     "$repo/shell/ssh-access-gate.sh" </dev/null >/dev/null 2>&1
 ) &
 abort_pid=$!
 /bin/sleep 0.2
+dialog_pid=$(<"$dialog_pid_file")
 kill -TERM "$abort_pid" 2>/dev/null || true
 wait "$abort_pid" 2>/dev/null || true
 
+if kill -0 "$dialog_pid" 2>/dev/null; then
+  kill -9 "$dialog_pid" 2>/dev/null || true
+  print -u2 '客户端断开后独立弹窗子进程仍残留未退出。'
+  exit 1
+fi
 [[ "$(<"$gate_log")" == *'decision=CLIENT_ABORT'* ]] || {
   print -u2 '客户端中途断开未记录 CLIENT_ABORT。'
   exit 1

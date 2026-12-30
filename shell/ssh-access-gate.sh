@@ -29,14 +29,15 @@ fi
 mosh_command="(^|;[[:space:]]*)(/opt/homebrew/bin/)?mosh-server([[:space:]]+|$)"
 mosh_start="${mosh_command}('new'|new)([[:space:]]|$)"
 
-# 记录每次门禁判定时的耗时、本机锁屏与键鼠空闲状态，便于事后区分无人超时放行与本机人工点击；
+# 记录每次门禁判定时的耗时、本机锁屏与交互空闲状态；
+# 将点击/滚轮/按键（input_idle）与纯光标移动（cursor_idle）拆开统计，避免 Amphetamine 等防休眠移鼠工具掩盖真实空闲时长。
 # 日志失败不得阻断正常登录，且禁止向标准输出写入内容以免破坏 Mosh/SCP 等非交互协议。
 log_gate_event() {
     local decision="$1" elapsed="${2:--}"
     local log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/etos"
     local log_file="$log_dir/ssh-access-gate.log"
-    local timestamp mode="command" screen_state="unknown" hid_idle="-"
-    local console_info idle_ns cmd_clean
+    local timestamp mode="command" screen_state="unknown" input_idle="-" cursor_idle="-"
+    local console_info idle_pair parsed_input parsed_cursor idle_ns cmd_clean
 
     timestamp=$(date '+%Y-%m-%dT%H:%M:%S%z')
     if [[ "${SSH_ORIGINAL_COMMAND:-}" =~ $mosh_command ]]; then
@@ -54,9 +55,31 @@ log_gate_event() {
                 screen_state="unlocked"
             fi
         fi
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        idle_pair=$(python3 -c '
+import ctypes
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+f = lambda t: cg.CGEventSourceSecondsSinceLastEventType(0, t)
+inp = min(f(t) for t in (1, 3, 25, 22, 10, 12))
+cur = f(5)
+if inp >= 0 and cur >= 0:
+    print(f"{int(inp)}s {int(cur)}s")
+' 2>/dev/null)
+        read -r parsed_input parsed_cursor <<< "$idle_pair"
+        if [[ "$parsed_input" =~ ^[0-9]+s$ && "$parsed_cursor" =~ ^[0-9]+s$ ]]; then
+            input_idle="$parsed_input"
+            cursor_idle="$parsed_cursor"
+        fi
+    fi
+
+    if [[ "$cursor_idle" == "-" ]] && command -v ioreg >/dev/null 2>&1; then
         idle_ns=$(ioreg -r -c IOHIDSystem -d1 2>/dev/null | awk '/"HIDIdleTime"/ {print $NF; exit}')
         if [[ "$idle_ns" =~ ^[0-9]+$ ]]; then
-            hid_idle="$(( idle_ns / 1000000000 ))s"
+            cursor_idle="$(( idle_ns / 1000000000 ))s"
         fi
     fi
 
@@ -64,9 +87,9 @@ log_gate_event() {
     (
         umask 077
         mkdir -p "$log_dir" &&
-            printf '%s\tdecision=%s\tuser=%s\tip=%s\telapsed=%s\tscreen=%s\thid_idle=%s\tmode=%s\tcmd=%s\n' \
+            printf '%s\tdecision=%s\tuser=%s\tip=%s\telapsed=%s\tscreen=%s\tinput_idle=%s\tcursor_idle=%s\tmode=%s\tcmd=%s\n' \
                 "$timestamp" "$decision" "$CURRENT_USER" "${REMOTE_IP:--}" "$elapsed" \
-                "$screen_state" "$hid_idle" "$mode" "$cmd_clean" >> "$log_file"
+                "$screen_state" "$input_idle" "$cursor_idle" "$mode" "$cmd_clean" >> "$log_file"
     ) 2>/dev/null || true
 }
 
@@ -96,21 +119,20 @@ if [[ "$REMOTE_IP" == "127.0.0.1" || "$REMOTE_IP" == "::1" ]]; then
     start_session local
 fi
 
-# AppleScript 弹窗认证逻辑：区分 30 秒超时放行、本机手动点击与弹窗异常兜底。
+# 由每次连接独立的 osascript 进程自身承载模态窗口，禁止委托给常驻单例 System Events：
+# 避免断线重连或并发连接在单例进程内形成嵌套模态栈，导致旧定时器提前关闭新弹窗并留下永不超时的僵尸窗口。
 AS_SCRIPT=$(cat <<EOF
 try
-    tell application "System Events"
-        activate
-        set dialogResult to display dialog "SSH 登录请求：\n\n身份: $CURRENT_USER\n来源 IP: $REMOTE_IP\n\n是否允许连接？\n(30秒无响应将自动放行)" buttons {"DENY", "ALLOW"} default button "ALLOW" cancel button "DENY" giving up after 30 with title "SSH 访问控制" with icon caution
+    activate
+    set dialogResult to display dialog "SSH 登录请求：\n\n身份: $CURRENT_USER\n来源 IP: $REMOTE_IP\n\n是否允许连接？\n(30秒无响应将自动放行)" buttons {"DENY", "ALLOW"} default button "ALLOW" cancel button "DENY" giving up after 30 with title "SSH 访问控制" with icon caution
 
-        if gave up of dialogResult is true then
-            return "TIMEOUT_ALLOW"
-        else if button returned of dialogResult is "ALLOW" then
-            return "MANUAL_ALLOW"
-        else
-            return "MANUAL_DENY"
-        end if
-    end tell
+    if gave up of dialogResult is true then
+        return "TIMEOUT_ALLOW"
+    else if button returned of dialogResult is "ALLOW" then
+        return "MANUAL_ALLOW"
+    else
+        return "MANUAL_DENY"
+    end if
 on error errMsg number errNum
     if errNum is -128 then
         return "MANUAL_DENY"
@@ -126,12 +148,13 @@ GATE_START=$SECONDS
 GATE_HANDLED=0
 TMP_FILE=$(mktemp "${TMPDIR:-/tmp}/ssh-gate.XXXXXX")
 
-# 客户端在审批完成前断开时，结束本机未完成的弹窗、清理临时文件并记录中断审计。
+# 客户端在审批完成前断开时，直接终止持有窗口的 osascript 子进程，确保桌面弹窗随连接立即销毁。
 cleanup_gate() {
     local exit_code=$?
     if [[ "$GATE_HANDLED" -eq 0 ]]; then
         if [[ -n "${AS_PID:-}" ]] && kill -0 "$AS_PID" 2>/dev/null; then
             kill "$AS_PID" 2>/dev/null
+            wait "$AS_PID" 2>/dev/null
         fi
         log_gate_event "CLIENT_ABORT" "$(( SECONDS - GATE_START ))s"
     fi
