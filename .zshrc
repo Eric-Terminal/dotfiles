@@ -159,3 +159,10 @@ alias gpg-sign='gpg --clear-sign'
 alias gpg-verify='gpg --verify'
 
 alias gola='export TZ="America/Los_Angeles" LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8"'
+
+# 在桌面 Aqua 终端首次打开时静默预热 tmux 服务端，确保后续远程连接也继承桌面钥匙串与隐私权限。
+if [[ "$OSTYPE" == darwin* && -o interactive && -z "${TMUX:-}" && -z "${SSH_CONNECTION:-}" && -z "${SSH_CLIENT:-}" && -z "${SSH_TTY:-}" && ! -S "${TMUX_TMPDIR:-/tmp}/tmux-$UID/default" ]]; then
+  if command -v tmux >/dev/null 2>&1 && [[ "$(launchctl managername 2>/dev/null)" == "Aqua" ]]; then
+    tmux start-server >/dev/null 2>&1
+  fi
+fi
