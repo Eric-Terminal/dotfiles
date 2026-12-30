@@ -5,8 +5,9 @@ set -euo pipefail
 repo=${0:A:h:h}
 temp_dir=$(mktemp -d)
 trap 'rm -rf "$temp_dir"' EXIT
-mkdir "$temp_dir/bin"
+mkdir "$temp_dir/bin" "$temp_dir/tmp"
 pending="$temp_dir/cache/etos-mosh-login"
+gate_log="$temp_dir/.local/state/etos/ssh-access-gate.log"
 
 # 不弹真实窗口、不改防火墙，也不启动实际的 UDP 服务。
 cat > "$temp_dir/bin/osascript" <<'EOF'
@@ -25,10 +26,23 @@ EOF
 printf '#!/bin/sh\necho Eric\n' > "$temp_dir/bin/whoami"
 printf '#!/bin/sh\nexit 0\n' > "$temp_dir/bin/sudo"
 printf '#!/bin/sh\nexit 0\n' > "$temp_dir/bin/sleep"
+cat > "$temp_dir/bin/ioreg" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-n" ]; then
+  if [ "${MOCK_SCREEN_LOCKED:-0}" = "1" ]; then
+    echo '  "IOConsoleUsers" = ({"kCGSSessionUserNameKey"="Eric","CGSSessionScreenIsLocked"=Yes})'
+  else
+    echo '  "IOConsoleUsers" = ({"kCGSSessionUserNameKey"="Eric"})'
+  fi
+elif [ "$1" = "-r" ]; then
+  echo "  \"HIDIdleTime\" = ${MOCK_HID_IDLE_NS:-12000000000}"
+fi
+EOF
 chmod +x "$temp_dir"/bin/*
 
 gate() {
-  env -i HOME="$temp_dir" XDG_CACHE_HOME="$temp_dir/cache" SHELL=/bin/zsh \
+  env -i HOME="$temp_dir" XDG_CACHE_HOME="$temp_dir/cache" TMPDIR="$temp_dir/tmp" SHELL=/bin/zsh \
+    MOCK_SCREEN_LOCKED="${MOCK_SCREEN_LOCKED:-0}" MOCK_HID_IDLE_NS="${MOCK_HID_IDLE_NS:-12000000000}" \
     PATH="$temp_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" SSH_CLIENT="$1 54321 22" \
     REPLY_FOR_TEST="$2" SSH_ORIGINAL_COMMAND="$3" SSH_TTY="${4:-}" TERM=xterm-256color COLUMNS="${5:-80}" \
     "$repo/shell/ssh-access-gate.sh"
@@ -109,6 +123,45 @@ done
 ssh_output=$(gate "$ip" ALLOW true /dev/ttys001 32 </dev/null)
 [[ "$ssh_output" == *$'\r\033[KAwaiting approval (30s)\r\033[KAwaiting approval (29s)'* ]] || {
   print -u2 '普通 SSH 在窄屏上未能原地刷新倒计时。'
+  exit 1
+}
+
+# 审计日志应区分无人超时与本机人工点击，并记录锁屏状态、键鼠空闲时间且不遗留临时文件。
+MOCK_SCREEN_LOCKED=1 MOCK_HID_IDLE_NS=900000000000 gate "$ip" TIMEOUT_ALLOW 'true'
+MOCK_SCREEN_LOCKED=0 MOCK_HID_IDLE_NS=24000000000 gate "$ip" MANUAL_ALLOW 'true'
+
+[[ -f "$gate_log" && "$(stat -f '%Lp' "$gate_log")" == "600" ]] || {
+  print -u2 '门禁审计日志未创建或权限不是 600。'
+  exit 1
+}
+log_contents=$(<"$gate_log")
+[[ "$log_contents" == *$'decision=MANUAL_DENY\tuser=eric\tip=192.0.2.12'* &&
+   "$log_contents" == *$'decision=LOCAL_ALLOW\tuser=eric\tip=127.0.0.1\telapsed=0s'* &&
+   "$log_contents" == *$'decision=TIMEOUT_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=locked\thid_idle=900s\tmode=command\tcmd=true'* &&
+   "$log_contents" == *$'decision=MANUAL_ALLOW\tuser=eric\tip=192.0.2.12'*$'\tscreen=unlocked\thid_idle=24s\tmode=command\tcmd=true'* ]] || {
+  print -u2 '门禁审计日志字段不符合预期。'
+  exit 1
+}
+
+# 客户端在审批中途断开时应清理临时文件并记录 CLIENT_ABORT。
+(
+  exec env -i HOME="$temp_dir" XDG_CACHE_HOME="$temp_dir/cache" TMPDIR="$temp_dir/tmp" SHELL=/bin/zsh \
+    PATH="$temp_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" SSH_CLIENT="$ip 54321 22" \
+    REPLY_FOR_TEST="ALLOW" SSH_ORIGINAL_COMMAND="true" SSH_TTY="/dev/ttys001" TERM=xterm-256color COLUMNS=80 \
+    "$repo/shell/ssh-access-gate.sh" </dev/null >/dev/null 2>&1
+) &
+abort_pid=$!
+/bin/sleep 0.2
+kill -TERM "$abort_pid" 2>/dev/null || true
+wait "$abort_pid" 2>/dev/null || true
+
+[[ "$(<"$gate_log")" == *'decision=CLIENT_ABORT'* ]] || {
+  print -u2 '客户端中途断开未记录 CLIENT_ABORT。'
+  exit 1
+}
+remaining_tmp=("$temp_dir"/tmp/ssh-gate.*(N))
+(( ${#remaining_tmp} == 0 )) || {
+  print -u2 '门禁临时文件未清理干净。'
   exit 1
 }
 
